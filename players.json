@@ -1,0 +1,26 @@
+{
+  "users": {
+    "1085019303": {
+      "tg_id": "1085019303",
+      "username": "artemputsak",
+      "full_name": "Artem",
+      "nickname": "crypto_soul",
+      "nick_locked": true,
+      "record": 30,
+      "wins": 3,
+      "losses": 9,
+      "updated_at": "2026-12-08T10:07:03.131865+00:00"
+    },
+    "5996792221": {
+      "tg_id": "5996792221",
+      "username": "meneger_soul",
+      "full_name": "Meneger Soul",
+      "nickname": "meneger_soul",
+      "nick_locked": true,
+      "record": 0,
+      "wins": 0,
+      "losses": 0,
+      "updated_at": "2026-12-08T09:10:45.575243+00:00"
+    }
+  }
+}
