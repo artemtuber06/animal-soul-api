@@ -1,13 +1,16 @@
 import asyncio
 import json
+import os
 import random
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from aiogram import Bot, Dispatcher
+import httpx
+from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command, CommandStart
 from aiogram.types import (
+    CallbackQuery,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     MenuButtonWebApp,
@@ -15,7 +18,15 @@ from aiogram.types import (
     WebAppInfo,
 )
 
-BOT_TOKEN = "9138926739:AAGDdEV7Uy_w9J8sf_uZbf5DMyD8jN6R-Xs"
+# локальний запуск: читаємо змінні з файлу .env поруч зі скриптом (на Render його немає)
+_env_file = Path(__file__).resolve().parent / ".env"
+if _env_file.exists():
+    for _line in _env_file.read_text(encoding="utf-8-sig").splitlines():
+        _key, _sep, _value = _line.strip().partition("=")
+        if _sep and not _key.startswith("#"):
+            os.environ.setdefault(_key.strip(), _value.strip().strip("\"'"))
+
+BOT_TOKEN = os.environ["BOT_TOKEN"].strip()  # токен тільки зі змінної середовища
 WEB_APP_URL = "https://animal-soul-app.vercel.app"
 BOT_USERNAME = "animal_soul_bot"
 ADMIN_ID = 1085019303
@@ -32,8 +43,24 @@ bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
 
 
+def now_utc() -> datetime:
+    return datetime.now(timezone.utc)
+
+
 def now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    return now_utc().isoformat()
+
+
+def parse_iso(ts: str | None) -> datetime | None:
+    if not ts:
+        return None
+    try:
+        dt = datetime.fromisoformat(ts)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt
+    except ValueError:
+        return None
 
 
 def default_catalog() -> dict[str, Any]:
@@ -90,20 +117,69 @@ def save_catalog(data: dict[str, Any]) -> None:
         save_json(FRONTEND_DATA_FILE, data)
 
 
+SUPABASE_URL = os.getenv("SUPABASE_URL", "").strip().rstrip("/")
+SUPABASE_SERVICE_KEY = os.getenv("SUPABASE_SERVICE_KEY", "").strip()
+USE_SUPABASE = bool(SUPABASE_URL and SUPABASE_SERVICE_KEY)
+
+
+def sb_request(method: str, table: str, params: dict | None = None, body: Any = None,
+               prefer: str = "return=representation") -> Any:
+    headers = {"apikey": SUPABASE_SERVICE_KEY, "Prefer": prefer}
+    if not SUPABASE_SERVICE_KEY.startswith("sb_"):
+        headers["Authorization"] = f"Bearer {SUPABASE_SERVICE_KEY}"
+    with httpx.Client(timeout=10) as client:
+        res = client.request(
+            method, f"{SUPABASE_URL}/rest/v1/{table}", params=params, json=body, headers=headers
+        )
+        res.raise_for_status()
+        return res.json() if res.content else None
+
+
 def load_players() -> dict[str, Any]:
-    return load_json(PLAYERS_FILE, {"users": {}})
+    if not USE_SUPABASE:
+        return load_json(PLAYERS_FILE, {"users": {}})
+
+    users = {u["tg_id"]: {**u, "history": []} for u in sb_request("GET", "players", {"select": "*"})}
+    # історія за 7 днів потрібна для статистики адміна
+    since = (now_utc() - timedelta(days=7)).isoformat()
+    events = sb_request(
+        "GET", "player_events",
+        {"select": "*", "created_at": f"gte.{since}", "order": "created_at.desc"},
+    )
+    for ev in events:
+        if ev["tg_id"] in users:
+            users[ev["tg_id"]]["history"].append({**ev, "ts": ev["created_at"]})
+    return {"users": users}
 
 
-def save_players(data: dict[str, Any]) -> None:
-    save_json(PLAYERS_FILE, data)
+def save_user(user: dict[str, Any]) -> None:
+    """Зберігає тільки профіль, щоб бот не затирав рахунок із гри."""
+    if not USE_SUPABASE:
+        db = load_players()
+        db.setdefault("users", {})[user["tg_id"]] = user
+        save_json(PLAYERS_FILE, db)
+        return
+
+    fields = ("tg_id", "username", "full_name", "nickname", "nick_locked", "updated_at")
+    sb_request(
+        "POST", "players", {"on_conflict": "tg_id"}, {k: user[k] for k in fields if k in user},
+        prefer="resolution=merge-duplicates,return=minimal",
+    )
 
 
 def load_support() -> list[dict[str, Any]]:
-    return load_json(SUPPORT_FILE, [])
+    if not USE_SUPABASE:
+        return load_json(SUPPORT_FILE, [])
+    return sb_request("GET", "support_tickets", {"select": "*", "order": "id.asc"})
 
 
-def save_support(tickets: list[dict[str, Any]]) -> None:
-    save_json(SUPPORT_FILE, tickets)
+def add_ticket(ticket: dict[str, Any]) -> dict[str, Any]:
+    if USE_SUPABASE:
+        return sb_request("POST", "support_tickets", body=ticket)[0]
+    tickets = load_support()
+    ticket = {"id": len(tickets) + 1, **ticket}
+    save_json(SUPPORT_FILE, tickets + [ticket])
+    return ticket
 
 
 def upsert_user_from_message(message: Message) -> dict[str, Any] | None:
@@ -127,9 +203,9 @@ def upsert_user_from_message(message: Message) -> dict[str, Any] | None:
             "record": 0,
             "wins": 0,
             "losses": 0,
+            "history": [],
             "updated_at": now_iso(),
         }
-        users[tg_id] = user
     else:
         user["username"] = username or user.get("username", "")
         user["full_name"] = full_name or user.get("full_name", "")
@@ -138,12 +214,16 @@ def upsert_user_from_message(message: Message) -> dict[str, Any] | None:
             user["nick_locked"] = True
         user["updated_at"] = now_iso()
 
-    save_players(db)
+    save_user(user)
     return user
 
 
+def is_admin_id(user_id: int | None) -> bool:
+    return bool(user_id and user_id == ADMIN_ID)
+
+
 def is_admin(message: Message) -> bool:
-    return bool(message.from_user and message.from_user.id == ADMIN_ID)
+    return is_admin_id(message.from_user.id if message.from_user else None)
 
 
 def find_card_by_id(
@@ -163,7 +243,7 @@ def build_share_url(card_id: str) -> str:
 def build_open_3d_keyboard(url: str = WEB_APP_URL) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text="Відкрити 3D", web_app=WebAppInfo(url=url))]
+            [InlineKeyboardButton(text="🐊 Відкрити ANIMAL SOUL", web_app=WebAppInfo(url=url))]
         ]
     )
 
@@ -179,6 +259,217 @@ def build_card_keyboard(card_id: str) -> InlineKeyboardMarkup:
             [InlineKeyboardButton(text="Гра / Арена", web_app=WebAppInfo(url=game_url))],
             [InlineKeyboardButton(text="Посилання картки", url=share_url)],
         ]
+    )
+
+
+def build_admin_main_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="📊 Статистика", callback_data="adm:stats:all"),
+                InlineKeyboardButton(text="👥 Гравці", callback_data="adm:users"),
+            ],
+            [
+                InlineKeyboardButton(text="📩 Звернення", callback_data="adm:tickets"),
+                InlineKeyboardButton(text="🃏 Набори карток", callback_data="adm:sets"),
+            ],
+            [
+                InlineKeyboardButton(text="⚙️ Шпаргалка команд", callback_data="adm:help"),
+            ],
+            [
+                InlineKeyboardButton(text="🐊 Відкрити Mini App", web_app=WebAppInfo(url=WEB_APP_URL)),
+            ],
+        ]
+    )
+
+
+def build_stats_keyboard(active_period: str = "all") -> InlineKeyboardMarkup:
+    def label(code: str, title: str) -> str:
+        return f"✅ {title}" if active_period == code else title
+
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text=label("all", "Весь час"), callback_data="adm:stats:all"),
+                InlineKeyboardButton(text=label("7d", "7 днів"), callback_data="adm:stats:7d"),
+                InlineKeyboardButton(text=label("1h", "1 година"), callback_data="adm:stats:1h"),
+            ],
+            [
+                InlineKeyboardButton(text="👥 Список гравців", callback_data="adm:users"),
+                InlineKeyboardButton(text="⬅️ Меню адміна", callback_data="adm:menu"),
+            ],
+        ]
+    )
+
+
+def build_back_admin_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="📊 Статистика", callback_data="adm:stats:all"),
+                InlineKeyboardButton(text="⬅️ Меню адміна", callback_data="adm:menu"),
+            ]
+        ]
+    )
+
+
+def format_admin_menu_text() -> str:
+    db = load_players()
+    users = list(db.get("users", {}).values())
+    tickets = load_support()
+    return (
+        "🛠 <b>Адмін-панель ANIMAL SOUL</b>\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        f"👥 Усього гравців у базі: <b>{len(users)}</b>\n"
+        f"📩 Звернень у підтримку: <b>{len(tickets)}</b>\n\n"
+        "Обери розділ кнопками нижче:"
+    )
+
+
+def format_stats_text(period: str = "all") -> str:
+    db = load_players()
+    users = list(db.get("users", {}).values())
+    tickets = load_support()
+    now = now_utc()
+
+    if period == "1h":
+        cutoff = now - timedelta(hours=1)
+        period_title = "за 1 годину"
+    elif period == "7d":
+        cutoff = now - timedelta(days=7)
+        period_title = "за 7 днів"
+    else:
+        cutoff = None
+        period_title = "за весь час"
+
+    if cutoff is None:
+        total_users = len(users)
+        active_users = sum(
+            1 for u in users if int(u.get("wins", 0)) + int(u.get("losses", 0)) > 0 or int(u.get("record", 0)) > 0
+        )
+        total_wins = sum(int(u.get("wins", 0)) for u in users)
+        total_losses = sum(int(u.get("losses", 0)) for u in users)
+        top_record = max((int(u.get("record", 0)) for u in users), default=0)
+        tickets_count = len(tickets)
+    else:
+        total_users = len(users)
+        active_users = 0
+        total_wins = 0
+        total_losses = 0
+        top_record = 0
+
+        for u in users:
+            history = u.get("history") or []
+            u_wins = 0
+            u_losses = 0
+            u_rec = 0
+            if history:
+                for ev in history:
+                    ev_dt = parse_iso(ev.get("ts"))
+                    if ev_dt and ev_dt >= cutoff:
+                        u_rec = max(u_rec, int(ev.get("score", 0)))
+                        u_wins += int(ev.get("wins_delta", 0))
+                        u_losses += int(ev.get("losses_delta", 0))
+            else:
+                upd_dt = parse_iso(u.get("updated_at"))
+                if upd_dt and upd_dt >= cutoff:
+                    u_rec = int(u.get("record", 0))
+                    u_wins = int(u.get("wins", 0))
+                    u_losses = int(u.get("losses", 0))
+
+            if u_wins > 0 or u_losses > 0 or u_rec > 0:
+                active_users += 1
+            total_wins += u_wins
+            total_losses += u_losses
+            top_record = max(top_record, u_rec)
+
+        tickets_count = sum(
+            1 for t in tickets if (parse_iso(t.get("created_at")) or datetime.min.replace(tzinfo=timezone.utc)) >= cutoff
+        )
+
+    return (
+        f"📊 <b>Статистика ANIMAL SOUL ({period_title})</b>\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        f"• Усього гравців у базі: <b>{total_users}</b>\n"
+        f"• Зіграли за період: <b>{active_users}</b>\n"
+        f"• Найвищий рекорд: <b>{top_record}</b>\n"
+        f"• Виграшів: <b>{total_wins}</b>\n"
+        f"• Програшів: <b>{total_losses}</b>\n"
+        f"• Звернень у підтримку: <b>{tickets_count}</b>"
+    )
+
+
+def format_users_text() -> str:
+    db = load_players()
+    users = list(db.get("users", {}).values())
+    if not users:
+        return "👥 Користувачів поки немає."
+
+    users.sort(key=lambda u: (int(u.get("record", 0)), int(u.get("wins", 0))), reverse=True)
+    lines = [
+        f"👥 <b>Користувачі ANIMAL SOUL ({len(users)}):</b>",
+        "━━━━━━━━━━━━━━━━━━",
+    ]
+    for idx, u in enumerate(users[:35], start=1):
+        tg_handle = f"@{u['username']}" if u.get("username") else "без @username"
+        nick = u.get("nickname") or "—"
+        lines.append(
+            f"{idx}. <b>{nick}</b> • <code>{u['tg_id']}</code> ({tg_handle})\n"
+            f"    🏆 Рекорд: <b>{u.get('record', 0)}</b> • В/П: {u.get('wins', 0)}/{u.get('losses', 0)}"
+        )
+    return "\n".join(lines)
+
+
+def format_tickets_text() -> str:
+    tickets = load_support()
+    if not tickets:
+        return "📩 Звернень у підтримку поки немає."
+
+    lines = [
+        f"📩 <b>Останні звернення ({len(tickets)}):</b>",
+        "━━━━━━━━━━━━━━━━━━",
+    ]
+    for t in reversed(tickets[-10:]):
+        tg_handle = f"@{t['username']}" if t.get("username") else "без @username"
+        lines.append(
+            f"<b>#{t['id']}</b> • {t.get('nickname') or '—'} ({tg_handle})\n"
+            f"🆔 <code>{t.get('tg_id')}</code>\n"
+            f"💬 {t.get('message')}\n"
+            f"↳ <code>/reply {t.get('tg_id')} Відповідь</code> | <code>/set_nick {t.get('tg_id')} Нік</code>"
+        )
+    return "\n".join(lines)
+
+
+def format_sets_text() -> str:
+    data = load_catalog()
+    sets = data.get("sets", [])
+    if not sets:
+        return "🃏 Наборів поки немає."
+
+    lines = [
+        "🃏 <b>Доступні набори ANIMAL SOUL:</b>",
+        "━━━━━━━━━━━━━━━━━━",
+    ]
+    for s in sets:
+        count = len(s.get("cards", []))
+        lines.append(
+            f"• <b>{s['title']}</b> (<code>{s['id']}</code>, код <code>{s['code']}</code>) — {count} карток"
+        )
+    return "\n".join(lines)
+
+
+def format_admin_help_text() -> str:
+    return (
+        "⚙️ <b>Команди керування ANIMAL SOUL</b>\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        "<b>Гравці та підтримка:</b>\n"
+        "• <code>/set_nick TG_ID НовийНік</code> — змінити нік гравцю\n"
+        "• <code>/reply TG_ID Текст</code> — відповісти на звернення\n\n"
+        "<b>Колекції:</b>\n"
+        "• <code>/gen_set crocodiles CRO \"Crocodile Set\" Fire</code>\n"
+        "• <code>/add_card crocodiles #013 \"Shadow Croc\" Mythic Shadow</code>\n"
+        "• <code>/edit_card ID name=\"Нова назва\" rarity=Epic new_id=true</code>\n"
+        "• <code>/card ID</code> — переглянути картку"
     )
 
 
@@ -215,9 +506,14 @@ async def cmd_start(message: Message) -> None:
         if user and user.get("nickname")
         else "Нік ще не задано — введіть його у вкладці «Рейтинг»."
     )
+    kb = build_open_3d_keyboard(WEB_APP_URL)
+    if is_admin(message):
+        kb.inline_keyboard.append(
+            [InlineKeyboardButton(text="🛠 Адмін-панель", callback_data="adm:menu")]
+        )
     await message.answer(
         text=f"Привіт! Я ваш крокодильчик 🐊\n{nick_hint}",
-        reply_markup=build_open_3d_keyboard(WEB_APP_URL),
+        reply_markup=kb,
         parse_mode="HTML",
     )
 
@@ -236,31 +532,34 @@ async def cmd_support(message: Message) -> None:
         )
         return
 
-    tickets = load_support()
     ticket = {
-        "id": len(tickets) + 1,
         "tg_id": user["tg_id"],
         "username": user.get("username", ""),
         "nickname": user.get("nickname", ""),
         "message": raw,
         "created_at": now_iso(),
     }
-    tickets.append(ticket)
-    save_support(tickets)
+    ticket = add_ticket(ticket)
 
     await message.answer("✅ Звернення надіслано адміністратору. Очікуй відповіді в цьому чаті.")
 
     tg_handle = f"@{user['username']}" if user.get("username") else "без @username"
     admin_text = (
         f"📩 <b>Нове звернення #{ticket['id']}</b>\n"
-        f"TG ID: <code>{user['tg_id']}</code> ({tg_handle})\n"
-        f"Поточний нік: <b>{user.get('nickname') or 'не задано'}</b>\n"
-        f"Текст: {raw}\n\n"
-        f"Відповісти: <code>/reply {user['tg_id']} Ваша відповідь</code>\n"
-        f"Змінити нік: <code>/set_nick {user['tg_id']} НовийНік</code>"
+        f"━━━━━━━━━━━━━━━━━━\n"
+        f"👤 Гравець: <b>{user.get('nickname') or 'не задано'}</b> ({tg_handle})\n"
+        f"🆔 TG ID: <code>{user['tg_id']}</code>\n"
+        f"💬 Текст:\n<blockquote>{raw}</blockquote>\n\n"
+        f"✍️ Відповісти: <code>/reply {user['tg_id']} Ваша відповідь</code>\n"
+        f"🏷 Змінити нік: <code>/set_nick {user['tg_id']} НовийНік</code>"
     )
     try:
-        await bot.send_message(chat_id=ADMIN_ID, text=admin_text, parse_mode="HTML")
+        await bot.send_message(
+            chat_id=ADMIN_ID,
+            text=admin_text,
+            reply_markup=build_back_admin_keyboard(),
+            parse_mode="HTML",
+        )
     except Exception:
         pass
 
@@ -285,7 +584,11 @@ async def cmd_reply(message: Message) -> None:
             text=f"💬 <b>Відповідь підтримки ANIMAL SOUL:</b>\n{reply_text}",
             parse_mode="HTML",
         )
-        await message.answer(f"✅ Відповідь надіслано користувачу <code>{target_tg_id}</code>.", parse_mode="HTML")
+        await message.answer(
+            f"✅ Відповідь надіслано користувачу <code>{target_tg_id}</code>.",
+            reply_markup=build_back_admin_keyboard(),
+            parse_mode="HTML",
+        )
     except Exception as exc:
         await message.answer(f"❌ Не вдалося надіслати повідомлення: {exc}")
 
@@ -320,17 +623,18 @@ async def cmd_set_nick(message: Message) -> None:
             "record": 0,
             "wins": 0,
             "losses": 0,
+            "history": [],
             "updated_at": now_iso(),
         }
-        users[target_tg_id] = user
     else:
         user["nickname"] = new_nick
         user["nick_locked"] = True
         user["updated_at"] = now_iso()
 
-    save_players(db)
+    save_user(user)
     await message.answer(
         f"✅ Для TG ID <code>{target_tg_id}</code> встановлено нік <b>{new_nick}</b>.",
+        reply_markup=build_back_admin_keyboard(),
         parse_mode="HTML",
     )
 
@@ -341,25 +645,11 @@ async def cmd_stats(message: Message) -> None:
         await message.answer("⛔ Доступ заборонено.")
         return
 
-    db = load_players()
-    users = list(db.get("users", {}).values())
-    tickets = load_support()
-
-    total_users = len(users)
-    total_wins = sum(int(u.get("wins", 0)) for u in users)
-    total_losses = sum(int(u.get("losses", 0)) for u in users)
-    top_record = max((int(u.get("record", 0)) for u in users), default=0)
-
-    text = (
-        "📊 <b>Статистика ANIMAL SOUL</b>\n\n"
-        f"• Гравців у базі: <b>{total_users}</b>\n"
-        f"• Найвищий рекорд: <b>{top_record}</b>\n"
-        f"• Усього виграшів: <b>{total_wins}</b>\n"
-        f"• Усього програшів: <b>{total_losses}</b>\n"
-        f"• Звернень у підтримку: <b>{len(tickets)}</b>\n\n"
-        "Список людей: <code>/users</code>"
+    await message.answer(
+        format_stats_text("all"),
+        reply_markup=build_stats_keyboard("all"),
+        parse_mode="HTML",
     )
-    await message.answer(text, parse_mode="HTML")
 
 
 @dp.message(Command("users"))
@@ -368,23 +658,11 @@ async def cmd_users(message: Message) -> None:
         await message.answer("⛔ Доступ заборонено.")
         return
 
-    db = load_players()
-    users = list(db.get("users", {}).values())
-    if not users:
-        await message.answer("Користувачів поки немає.")
-        return
-
-    users.sort(key=lambda u: int(u.get("record", 0)), reverse=True)
-    lines = ["👥 <b>Користувачі ANIMAL SOUL (TG):</b>"]
-    for u in users[:30]:
-        tg_handle = f"@{u['username']}" if u.get("username") else "без @username"
-        nick = u.get("nickname") or "—"
-        lines.append(
-            f"• <code>{u['tg_id']}</code> ({tg_handle}) • Нік: <b>{nick}</b> • "
-            f"Рекорд: {u.get('record', 0)} • В/П: {u.get('wins', 0)}/{u.get('losses', 0)}"
-        )
-
-    await message.answer("\n".join(lines), parse_mode="HTML")
+    await message.answer(
+        format_users_text(),
+        reply_markup=build_back_admin_keyboard(),
+        parse_mode="HTML",
+    )
 
 
 @dp.message(Command("card"))
@@ -417,19 +695,11 @@ async def cmd_card(message: Message) -> None:
 @dp.message(Command("sets"))
 async def cmd_sets(message: Message) -> None:
     upsert_user_from_message(message)
-    data = load_catalog()
-    sets = data.get("sets", [])
-    if not sets:
-        await message.answer("Наборів поки немає.")
-        return
-
-    lines = ["<b>Доступні набори ANIMAL SOUL:</b>"]
-    for s in sets:
-        count = len(s.get("cards", []))
-        lines.append(
-            f"• <b>{s['title']}</b> (<code>{s['id']}</code>, код <code>{s['code']}</code>) — {count} карток"
-        )
-    await message.answer("\n".join(lines), parse_mode="HTML")
+    await message.answer(
+        format_sets_text(),
+        reply_markup=build_back_admin_keyboard() if is_admin(message) else None,
+        parse_mode="HTML",
+    )
 
 
 @dp.message(Command("admin"))
@@ -438,20 +708,65 @@ async def cmd_admin(message: Message) -> None:
         await message.answer("⛔ Доступ заборонено.")
         return
 
-    text = (
-        "🛠 <b>Адмін-панель ANIMAL SOUL</b>\n\n"
-        "<b>Статистика та гравці:</b>\n"
-        "• <code>/stats</code> — загальна статистика\n"
-        "• <code>/users</code> — список гравців та їх TG\n"
-        "• <code>/set_nick TG_ID НовийНік</code> — змінити нік гравцю\n"
-        "• <code>/reply TG_ID Текст</code> — відповісти на звернення\n\n"
-        "<b>Колекції:</b>\n"
-        "• <code>/gen_set crocodiles CRO \"Crocodile Set\" Fire</code>\n"
-        "• <code>/add_card crocodiles #013 \"Shadow Croc\" Mythic Shadow</code>\n"
-        "• <code>/edit_card ID name=\"Нова назва\" rarity=Epic new_id=true</code>\n"
-        "• <code>/sets</code>"
+    await message.answer(
+        format_admin_menu_text(),
+        reply_markup=build_admin_main_keyboard(),
+        parse_mode="HTML",
     )
-    await message.answer(text, parse_mode="HTML")
+
+
+@dp.callback_query(F.data.startswith("adm:"))
+async def cb_admin_panel(callback: CallbackQuery) -> None:
+    if not is_admin_id(callback.from_user.id if callback.from_user else None):
+        await callback.answer("⛔ Доступ заборонено.", show_alert=True)
+        return
+
+    data = callback.data or ""
+    msg = callback.message
+    if not msg:
+        await callback.answer()
+        return
+
+    if data == "adm:menu":
+        await msg.edit_text(
+            format_admin_menu_text(),
+            reply_markup=build_admin_main_keyboard(),
+            parse_mode="HTML",
+        )
+    elif data.startswith("adm:stats"):
+        parts = data.split(":")
+        period = parts[2] if len(parts) >= 3 else "all"
+        await msg.edit_text(
+            format_stats_text(period),
+            reply_markup=build_stats_keyboard(period),
+            parse_mode="HTML",
+        )
+    elif data == "adm:users":
+        await msg.edit_text(
+            format_users_text(),
+            reply_markup=build_back_admin_keyboard(),
+            parse_mode="HTML",
+        )
+    elif data == "adm:tickets":
+        await msg.edit_text(
+            format_tickets_text(),
+            reply_markup=build_back_admin_keyboard(),
+            parse_mode="HTML",
+        )
+    elif data == "adm:sets":
+        await msg.edit_text(
+            format_sets_text(),
+            reply_markup=build_back_admin_keyboard(),
+            parse_mode="HTML",
+        )
+    elif data == "adm:help":
+        await msg.edit_text(
+            format_admin_help_text(),
+            reply_markup=build_back_admin_keyboard(),
+            parse_mode="HTML",
+        )
+
+    await callback.answer()
 
 
 @dp.message(Command("gen_set"))
@@ -657,16 +972,17 @@ async def cmd_edit_card(message: Message) -> None:
     )
 
 
-async def main() -> None:
+async def main(handle_signals: bool = True) -> None:
     load_catalog()
     load_players()
+    print("Сховище гравців:", "Supabase" if USE_SUPABASE else "ЛОКАЛЬНИЙ ФАЙЛ")
     await bot.set_chat_menu_button(
         menu_button=MenuButtonWebApp(
             text="Відкрити 3D",
             web_app=WebAppInfo(url=WEB_APP_URL),
         )
     )
-    await dp.start_polling(bot)
+    await dp.start_polling(bot, handle_signals=handle_signals)
 
 
 if __name__ == "__main__":
